@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PulseStream — 24/7 Live Streaming Studio</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-brand" id="brand-home" title="Go to Dashboard">
+        <svg class="brand-icon" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <rect width="28" height="28" rx="8" fill="#0F172A"/>
+          <path d="M6 15h3.5l2.2-5 3.6 9 2.5-4H22" stroke="#6366F1" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="brand-name">Pulse<span>Stream</span></span>
+      </div>
+
+      <nav class="nav-group">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon">⊞</span>
+          <span>Dashboard</span>
+        </button>
+        <button class="nav-item" data-view="streams">
+          <span class="nav-icon">◉</span>
+          <span>Streams</span>
+        </button>
+        <button class="nav-item" data-view="library">
+          <span class="nav-icon">▤</span>
+          <span>Media Library</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="ffmpeg-badge" class="status-pill status-muted">Checking FFmpeg...</div>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="breadcrumb">
+          <button type="button" id="crumb-home-btn" class="crumb-root-btn">Dashboard</button>
+          <span class="crumb-sep">&rsaquo;</span>
+          <span id="crumb-current" class="crumb-current">Overview</span>
+        </div>
+        <div class="mobile-nav">
+          <button type="button" class="mnav-btn active" data-view="dashboard">Dashboard</button>
+          <button type="button" class="mnav-btn" data-view="streams">Streams</button>
+          <button type="button" class="mnav-btn" data-view="library">Library</button>
+        </div>
+        <div class="topbar-pills">
+          <div id="top-streams-pill" class="top-pill">No active streams</div>
+          <div id="top-storage-pill" class="top-pill">0 MB used</div>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- VIEW 1: SINGLE-SCREEN DASHBOARD (NO SCROLL) -->
+        <section id="view-dashboard" class="view active">
+          <!-- Compact Top Action + KPI Row -->
+          <div class="dash-header-row">
+            <div>
+              <h1 class="page-h1">Broadcast Studio</h1>
+              <p class="muted-text">Manage your 24/7 loops and single-run RTMP streams from one place.</p>
+            </div>
+            <div class="header-actions">
+              <button type="button" id="dash-upload-btn" class="btn btn-outline">Upload Video</button>
+              <button type="button" id="dash-new-stream-btn" class="btn btn-primary">+ New Stream</button>
+            </div>
+          </div>
+
+          <div class="kpi-strip">
+            <button type="button" class="kpi-card" data-goto="streams">
+              <span class="kpi-label">Live Now</span>
+              <strong id="glance-live" class="kpi-val">0</strong>
+            </button>
+            <button type="button" class="kpi-card" data-goto="streams">
+              <span class="kpi-label">Saved Streams</span>
+              <strong id="glance-slots" class="kpi-val">0</strong>
+            </button>
+            <button type="button" class="kpi-card" data-goto="library">
+              <span class="kpi-label">Media Library</span>
+              <strong id="glance-videos" class="kpi-val">0</strong>
+            </button>
+          </div>
+
+          <!-- Interactive 3-Step Workflow -->
+          <div class="card workflow-card">
+            <div class="card-head-row">
+              <div>
+                <h3>Quick Start</h3>
+                <p class="muted-text">Click any step to jump straight into action</p>
+              </div>
+              <span id="workflow-pct-badge" class="badge badge-muted">0 / 3 Done</span>
+            </div>
+            <div class="workflow-bar"><div id="workflow-bar-fill" class="workflow-bar-fill" style="width: 0%;"></div></div>
+
+            <div class="workflow-grid workflow-grid-3">
+              <button type="button" id="step-1" class="wf-step wf-clickable">
+                <div class="wf-top">
+                  <span class="wf-num">1</span>
+                  <span id="wf-status-1" class="wf-status">Next &rarr;</span>
+                </div>
+                <strong>Upload a Video</strong>
+                <span class="wf-sub">Add MP4/MKV to library &rarr;</span>
+              </button>
+
+              <button type="button" id="step-2" class="wf-step wf-clickable">
+                <div class="wf-top">
+                  <span class="wf-num">2</span>
+                  <span id="wf-status-2" class="wf-status">Pending</span>
+                </div>
+                <strong>Set Up a Stream</strong>
+                <span class="wf-sub">Add RTMP URL &amp; Stream Key &rarr;</span>
+              </button>
+
+              <button type="button" id="step-3" class="wf-step wf-clickable">
+                <div class="wf-top">
+                  <span class="wf-num">3</span>
+                  <span id="wf-status-3" class="wf-status">Pending</span>
+                </div>
+                <strong>Go Live</strong>
+                <span class="wf-sub">Start 24/7 or single broadcast &rarr;</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Compact Bottom 2-Column Overview -->
+          <div class="dash-bottom-grid">
+            <div class="card compact-card">
+              <div class="card-head-row">
+                <h3>Recent Streams</h3>
+                <button class="link-btn" data-goto="streams">View all &rarr;</button>
+              </div>
+              <div id="dash-recent-streams" class="mini-list"></div>
+            </div>
+
+            <div class="card compact-card">
+              <div class="card-head-row">
+                <h3>Recent Videos</h3>
+                <button class="link-btn" data-goto="library">View all &rarr;</button>
+              </div>
+              <div id="dash-recent-videos" class="mini-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: STREAMS -->
+        <section id="view-streams" class="view">
+          <div class="card page-header-card">
+            <div>
+              <div class="page-title-row">
+                <h2>Streams</h2>
+                <span id="streams-count-label" class="count-label">0 streams</span>
+              </div>
+              <p class="muted-text">Configure independent 24/7 loops or single-run broadcasts.</p>
+            </div>
+            <button id="open-stream-modal-btn" class="btn btn-primary">+ New Stream</button>
+          </div>
+
+          <div id="stream-editor-card" class="card editor-card hidden">
+            <div class="card-head-row">
+              <h3 id="editor-title">Set up a stream</h3>
+              <button id="close-editor-btn" class="btn btn-outline btn-sm">Close</button>
+            </div>
+
+            <form id="stream-form" class="form">
+              <input type="hidden" id="slot-id" />
+
+              <div class="row-2">
+                <div class="field">
+                  <label for="slot-name">Stream Name</label>
+                  <input id="slot-name" type="text" placeholder="e.g. My 24/7 Live Stream" value="YouTube 24/7 Stream" required />
+                </div>
+                <div class="field">
+                  <div class="label-row">
+                    <label for="slot-video">Select Video</label>
+                    <label for="inline-video-upload" class="inline-upload-link">+ Upload video</label>
+                    <input id="inline-video-upload" type="file" accept=".mp4,.mkv,.mov,.flv,.webm,.avi" hidden />
+                  </div>
+                  <select id="slot-video" required>
+                    <option value="">-- No videos yet (click + Upload video) --</option>
+                  </select>
+                  <div id="inline-upload-wrap" class="inline-upload-progress hidden">
+                    <div class="progress-bar"><div id="inline-upload-fill" class="progress-fill"></div></div>
+                    <span id="inline-upload-text" class="progress-text">0%</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="field">
+                <label>Streaming Platform</label>
+                <div class="platform-tabs" id="platform-tabs">
+                  <button type="button" class="platform-tab active" data-url="rtmp://a.rtmp.youtube.com/live2">YouTube RTMP</button>
+                  <button type="button" class="platform-tab" data-url="rtmps://a.rtmps.youtube.com/live2">YouTube RTMPS</button>
+                  <button type="button" class="platform-tab" data-url="rtmp://live.twitch.tv/app">Twitch</button>
+                  <button type="button" class="platform-tab" data-url="custom">Custom RTMP</button>
+                </div>
+              </div>
+
+              <div class="row-2">
+                <div class="field">
+                  <label for="slot-rtmp">RTMP Server URL</label>
+                  <input id="slot-rtmp" type="text" value="rtmp://a.rtmp.youtube.com/live2" required />
+                </div>
+                <div class="field">
+                  <label for="slot-key">Stream Key</label>
+                  <div class="input-group">
+                    <input id="slot-key" type="password" placeholder="Paste your Stream Key" />
+                    <button type="button" id="toggle-key-btn" class="btn btn-outline btn-sm">Show</button>
+                  </div>
+                  <small id="key-hint" class="hint hidden">Leave blank to keep existing saved key.</small>
+                </div>
+              </div>
+
+              <div class="row-2">
+                <div class="field">
+                  <label for="slot-mode">Streaming Mode</label>
+                  <select id="slot-mode">
+                    <option value="prepared" selected>Auto-Prepare + 0% CPU Loop (Best)</option>
+                    <option value="reencode">Live Re-encode (Zero-Latency)</option>
+                    <option value="copy">Direct Copy (Raw File)</option>
+                  </select>
+                </div>
+                <div class="field" id="profile-field">
+                  <label for="slot-profile">Quality &amp; Bitrate (Flat CBR)</label>
+                  <select id="slot-profile">
+                    <option value="480p_1200k">480p Low-Net (1200k CBR)</option>
+                    <option value="720p_2200k" selected>720p Smooth (2200k CBR — Recommended)</option>
+                    <option value="1080p_3500k">1080p HD (3500k CBR)</option>
+                    <option value="1080p_4500k">1080p High (4500k CBR)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="toggles-bar">
+                <label class="toggle-item">
+                  <input id="slot-loop" type="checkbox" checked />
+                  <span class="toggle-slider"></span>
+                  <div>
+                    <strong>Infinite 24/7 Loop</strong>
+                    <span class="toggle-sub">Uncheck to stop automatically after one full playthrough</span>
+                  </div>
+                </label>
+                <label class="toggle-item">
+                  <input id="slot-reconnect" type="checkbox" checked />
+                  <span class="toggle-slider"></span>
+                  <div>
+                    <strong>Auto-Reconnect</strong>
+                    <span class="toggle-sub">Automatically resume if connection drops</span>
+                  </div>
+                </label>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">Start Live Stream</button>
+              </div>
+            </form>
+          </div>
+
+          <div id="streams-list" class="streams-list"></div>
+        </section>
+
+        <!-- VIEW 3: MEDIA LIBRARY -->
+        <section id="view-library" class="view">
+          <div class="card page-header-card">
+            <div>
+              <h2>Media Library</h2>
+              <p class="muted-text">Upload once, and your videos can loop around the clock.</p>
+            </div>
+            <label for="video-file-input" class="btn btn-primary">+ Upload Video</label>
+          </div>
+
+          <div class="card storage-card">
+            <div class="storage-row">
+              <strong>Storage</strong>
+              <span id="library-storage-text" class="muted-text">0 MB used</span>
+            </div>
+          </div>
+
+          <div id="library-next-banner" class="card next-banner hidden">
+            <div>
+              <strong>Video uploaded &amp; ready!</strong>
+              <span class="muted-text">Next step: configure your Stream Key and go live.</span>
+            </div>
+            <button type="button" id="library-goto-stream-btn" class="btn btn-primary btn-sm">Set up &amp; Go Live &rarr;</button>
+          </div>
+
+          <div class="library-toolbar">
+            <input id="video-search" type="text" class="search-input" placeholder="Search by name..." />
+            <select id="video-sort" class="sort-select">
+              <option value="newest">Newest first</option>
+              <option value="largest">Largest first</option>
+              <option value="name">Name (A-Z)</option>
+            </select>
+          </div>
+
+          <label id="drop-zone" class="drop-zone">
+            <input id="video-file-input" type="file" accept=".mp4,.mkv,.mov,.flv,.webm,.avi" hidden />
+            <div class="drop-circle">🎥</div>
+            <strong>Upload your video</strong>
+            <span class="muted-text">Click to browse or drag &amp; drop MP4, MKV, MOV, FLV, WEBM</span>
+          </label>
+
+          <div id="upload-progress-wrap" class="card progress-wrap hidden">
+            <div class="progress-bar"><div id="upload-progress-fill" class="progress-fill"></div></div>
+            <span id="upload-progress-text" class="progress-text">0%</span>
+          </div>
+
+          <div id="video-list" class="video-grid"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

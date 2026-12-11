@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# User-uploaded videos, prepared cache, and saved stream keys
+videos/
+data/
+*.mp4
+*.mkv
+*.mov
+*.flv
+*.webm
+*.avi
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

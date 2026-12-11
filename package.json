@@ -1,0 +1,22 @@
+{
+  "name": "pulsestream",
+  "version": "1.0.0",
+  "description": "PulseStream — Free self-hosted 24/7 YouTube & RTMP loop streaming studio powered by FFmpeg",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "keywords": [
+    "youtube-live",
+    "ffmpeg",
+    "rtmp",
+    "24-7-streaming",
+    "loop-stream",
+    "self-hosted"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "express": "^5.1.0",
+    "multer": "^2.0.0"
+  }
+}

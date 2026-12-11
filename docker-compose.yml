@@ -1,0 +1,14 @@
+services:
+  pulsestream:
+    build: .
+    container_name: pulsestream
+    restart: unless-stopped
+    ports:
+      - "3456:3456"
+    environment:
+      - PORT=3456
+      # Optional: set a password before exposing on a public VPS
+      - DASHBOARD_PASSWORD=
+    volumes:
+      - ./videos:/app/videos
+      - ./data:/app/data
