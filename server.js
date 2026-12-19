@@ -32,6 +32,7 @@ loadEnvFile();
 const PORT = process.env.PORT || 3456;
 const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || '';
 const MAX_UPLOAD_MB = Math.max(1, Number(process.env.MAX_UPLOAD_MB) || 4096);
+const PREVENT_SLEEP = process.env.PREVENT_SLEEP !== 'false';
 const VIDEOS_DIR = path.join(ROOT_DIR, 'videos');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const PREPARED_DIR = path.join(DATA_DIR, 'prepared');
@@ -157,6 +158,78 @@ const upload = multer({
 // Runtime state for active/saved stream slots & video metadata cache
 const streams = new Map();
 const videoMetaCache = new Map();
+let wakeLockProc = null;
+
+function hasActiveStream() {
+  for (const s of streams.values()) {
+    if (['running', 'preparing', 'reconnecting'].includes(s.status)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function releaseWakeLock() {
+  if (!wakeLockProc) return;
+  const proc = wakeLockProc;
+  wakeLockProc = null;
+  try {
+    if (proc.stdin) proc.stdin.end();
+  } catch {
+    // ignore
+  }
+  setTimeout(() => {
+    try {
+      if (!proc.killed) proc.kill();
+    } catch {
+      // ignore
+    }
+  }, 500).unref();
+}
+
+function syncWakeLock() {
+  if (!PREVENT_SLEEP || !hasActiveStream()) {
+    releaseWakeLock();
+    return;
+  }
+  if (wakeLockProc) return;
+
+  if (process.platform === 'win32') {
+    const psScript = [
+      'Add-Type -Name SleepUtil -Namespace Win32 -MemberDefinition \'[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);\'',
+      '$null = [Win32.SleepUtil]::SetThreadExecutionState([uint32]2147483649)',
+      'while ($null -ne [Console]::In.ReadLine()) {}',
+      '$null = [Win32.SleepUtil]::SetThreadExecutionState([uint32]2147483648)',
+    ].join('; ');
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+    const proc = spawn('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle',
+      'Hidden',
+      '-EncodedCommand',
+      encoded,
+    ], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    proc.on('error', () => {
+      if (wakeLockProc === proc) wakeLockProc = null;
+    });
+    proc.on('close', () => {
+      if (wakeLockProc === proc) wakeLockProc = null;
+    });
+    wakeLockProc = proc;
+  } else if (process.platform === 'darwin') {
+    const proc = spawn('caffeinate', ['-i', '-w', String(process.pid)], {
+      stdio: 'ignore',
+    });
+    proc.on('error', () => {
+      if (wakeLockProc === proc) wakeLockProc = null;
+    });
+    proc.on('close', () => {
+      if (wakeLockProc === proc) wakeLockProc = null;
+    });
+    wakeLockProc = proc;
+  }
+}
 
 function normalizeVideoFiles(videoFiles, videoFile) {
   const list = Array.isArray(videoFiles) && videoFiles.length
@@ -417,6 +490,7 @@ async function prepareVideosThenStream(slot, videoPaths) {
   slot.status = 'preparing';
   slot.startedAt = Date.now();
   slot.stats = {};
+  syncWakeLock();
 
   try {
     const preparedPaths = [];
@@ -446,6 +520,7 @@ async function prepareVideosThenStream(slot, videoPaths) {
     slot.startedAt = null;
     slot.lastError = err.message;
     pushLog(slot, `ERROR: ${err.message}`);
+    syncWakeLock();
   }
 }
 
@@ -494,6 +569,7 @@ function launchFfmpegStream(slot, inputPath, forceCopy, isConcat = false) {
   slot.status = 'running';
   slot.startedAt = Date.now();
   slot.stats = {};
+  syncWakeLock();
 
   const args = buildFfmpegArgs(slot, inputPath, forceCopy, isConcat);
   const modeLabel = forceCopy ? 'Prepared 0% CPU Copy' : (slot.mode === 'reencode' ? 'Live Re-encode' : 'Direct Copy');
@@ -536,6 +612,7 @@ function launchFfmpegStream(slot, inputPath, forceCopy, isConcat = false) {
       slot.status = 'stopped';
       slot.startedAt = null;
       pushLog(slot, 'Stream stopped by user.');
+      syncWakeLock();
       return;
     }
 
@@ -558,6 +635,7 @@ function launchFfmpegStream(slot, inputPath, forceCopy, isConcat = false) {
       } else {
         slot.lastError = `FFmpeg exited with code ${code}`;
       }
+      syncWakeLock();
     }
   });
 }
@@ -574,6 +652,7 @@ function stopFfmpegProcess(slot) {
   slot.pid = null;
   slot.status = 'stopped';
   slot.startedAt = null;
+  syncWakeLock();
 
   if (!procRef) {
     return Promise.resolve();
@@ -692,11 +771,11 @@ app.get('/api/health', (_req, res) => {
   let out = '';
   probe.stdout.on('data', (d) => { out += d.toString(); });
   probe.on('error', () => {
-    res.json({ ok: false, ffmpeg: false, message: 'FFmpeg not found in PATH' });
+    res.json({ ok: false, ffmpeg: false, wakeLockActive: Boolean(wakeLockProc), message: 'FFmpeg not found in PATH' });
   });
   probe.on('close', (code) => {
     const firstLine = out.split(/\r?\n/)[0] || '';
-    res.json({ ok: code === 0, ffmpeg: code === 0, version: firstLine });
+    res.json({ ok: code === 0, ffmpeg: code === 0, wakeLockActive: Boolean(wakeLockProc), version: firstLine });
   });
 });
 
@@ -937,6 +1016,7 @@ function startServer() {
   async function shutdown() {
     clearInterval(schedulerTimer);
     await Promise.all(Array.from(streams.values()).map((slot) => stopFfmpegProcess(slot)));
+    releaseWakeLock();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 2000).unref();
   }
@@ -963,5 +1043,7 @@ module.exports = {
   runSchedulerTick,
   loadSavedSlots,
   saveSlots,
+  syncWakeLock,
+  releaseWakeLock,
   startServer,
 };

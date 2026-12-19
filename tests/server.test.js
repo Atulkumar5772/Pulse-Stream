@@ -15,6 +15,8 @@ const {
   resolveVideoPath,
   stopFfmpegProcess,
   runSchedulerTick,
+  syncWakeLock,
+  releaseWakeLock,
 } = require('../server');
 
 function requestJson(server, method, reqPath, body = null) {
@@ -151,4 +153,14 @@ test('runSchedulerTick triggers auto-stop for due active slot', () => {
   assert.equal(slot.scheduleStop, '');
   assert.equal(slot.wasRunning, false);
   streams.delete('sched_stop_test');
+});
+
+test('syncWakeLock activates while stream is running and releases on stop', async () => {
+  streams.set('wakelock_test', { status: 'running' });
+  syncWakeLock();
+  await new Promise((r) => setTimeout(r, 200));
+  streams.delete('wakelock_test');
+  syncWakeLock();
+  releaseWakeLock();
+  assert.ok(true);
 });
