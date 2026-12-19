@@ -5,18 +5,87 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
+const ROOT_DIR = __dirname;
+
+// Load .env file if present (zero-dependency)
+function loadEnvFile(envPath = path.join(ROOT_DIR, '.env')) {
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    let val = line.slice(eqIdx + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (!(key in process.env)) {
+      process.env[key] = val;
+    }
+  }
+}
+
+loadEnvFile();
+
 const PORT = process.env.PORT || 3456;
 const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || '';
-const ROOT_DIR = __dirname;
+const MAX_UPLOAD_MB = Math.max(1, Number(process.env.MAX_UPLOAD_MB) || 4096);
 const VIDEOS_DIR = path.join(ROOT_DIR, 'videos');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const PREPARED_DIR = path.join(DATA_DIR, 'prepared');
 const STREAMS_FILE = path.join(DATA_DIR, 'streams.json');
+const KEY_FILE = path.join(DATA_DIR, '.key');
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 
 fs.mkdirSync(VIDEOS_DIR, { recursive: true });
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(PREPARED_DIR, { recursive: true });
+
+// Encryption helper for stream keys at rest
+function getEncryptionKey() {
+  if (process.env.ENCRYPTION_SECRET) {
+    return crypto.createHash('sha256').update(process.env.ENCRYPTION_SECRET).digest();
+  }
+  if (fs.existsSync(KEY_FILE)) {
+    const hex = fs.readFileSync(KEY_FILE, 'utf8').trim();
+    if (/^[0-9a-f]{64}$/i.test(hex)) {
+      return Buffer.from(hex, 'hex');
+    }
+  }
+  const key = crypto.randomBytes(32);
+  fs.writeFileSync(KEY_FILE, key.toString('hex'), { mode: 0o600 });
+  return key;
+}
+
+function encryptSecret(plain) {
+  if (!plain) return '';
+  const key = getEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptSecret(value) {
+  if (!value) return '';
+  if (!value.startsWith('enc:v1:')) return value; // Backward compatible with plain text
+  try {
+    const [, , ivHex, tagHex, dataHex] = value.split(':');
+    const key = getEncryptionKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(dataHex, 'hex')),
+      decipher.final(),
+    ]);
+    return decrypted.toString('utf8');
+  } catch {
+    return '';
+  }
+}
 
 const app = express();
 app.use(express.json());
@@ -75,6 +144,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
+  limits: { fileSize: MAX_UPLOAD_MB * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     if (!ALLOWED_VIDEO_EXTS.has(ext)) {
@@ -84,8 +154,16 @@ const upload = multer({
   },
 });
 
-// Runtime state for active/saved stream slots
+// Runtime state for active/saved stream slots & video metadata cache
 const streams = new Map();
+const videoMetaCache = new Map();
+
+function normalizeVideoFiles(videoFiles, videoFile) {
+  const list = Array.isArray(videoFiles) && videoFiles.length
+    ? videoFiles
+    : (videoFile ? [videoFile] : []);
+  return list.map((f) => path.basename(String(f))).filter(Boolean);
+}
 
 function loadSavedSlots() {
   if (!fs.existsSync(STREAMS_FILE)) return;
@@ -93,8 +171,15 @@ function loadSavedSlots() {
     const raw = JSON.parse(fs.readFileSync(STREAMS_FILE, 'utf8'));
     if (Array.isArray(raw)) {
       for (const item of raw) {
+        const videoFiles = normalizeVideoFiles(item.videoFiles, item.videoFile);
         streams.set(item.id, {
           ...item,
+          videoFiles,
+          videoFile: videoFiles[0] || '',
+          streamKey: decryptSecret(item.streamKey),
+          scheduleStart: item.scheduleStart || '',
+          scheduleStop: item.scheduleStop || '',
+          wasRunning: Boolean(item.wasRunning),
           status: 'stopped',
           startedAt: null,
           pid: null,
@@ -116,14 +201,18 @@ function saveSlots() {
   const serializable = Array.from(streams.values()).map((s) => ({
     id: s.id,
     name: s.name,
-    videoFile: s.videoFile,
+    videoFile: s.videoFiles[0] || s.videoFile || '',
+    videoFiles: s.videoFiles,
     rtmpUrl: s.rtmpUrl,
-    streamKey: s.streamKey,
+    streamKey: encryptSecret(s.streamKey),
     mode: s.mode,
     profile: s.profile,
     bitrate: s.bitrate,
     loop: s.loop,
     autoReconnect: s.autoReconnect,
+    scheduleStart: s.scheduleStart || '',
+    scheduleStop: s.scheduleStop || '',
+    wasRunning: Boolean(s.wasRunning),
   }));
   fs.writeFileSync(STREAMS_FILE, JSON.stringify(serializable, null, 2));
 }
@@ -150,7 +239,6 @@ function pushLog(slot, line) {
 }
 
 function parseFfmpegProgress(slot, line) {
-  // Example: frame= 123 fps=30.0 q=-1.0 size= 4567kB time=00:00:41.00 bitrate= 912.3kbits/s speed=1.00x
   const fpsMatch = line.match(/fps=\s*([\d.]+)/);
   const timeMatch = line.match(/time=\s*([\d:.]+)/);
   const bitrateMatch = line.match(/bitrate=\s*([^\s]+)/);
@@ -189,12 +277,25 @@ function resolveProfile(profileKey, legacyBitrate) {
   return { key: mapped, ...QUALITY_PROFILES[mapped] };
 }
 
-function buildFfmpegArgs(slot, videoPath, forceCopy = false) {
+function writeConcatPlaylist(slotId, filePaths) {
+  const safeId = String(slotId).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const listPath = path.join(PREPARED_DIR, `playlist_${safeId}.txt`);
+  const content = filePaths
+    .map((fp) => `file '${fp.replace(/'/g, "'\\''")}'`)
+    .join('\n');
+  fs.writeFileSync(listPath, content, 'utf8');
+  return listPath;
+}
+
+function buildFfmpegArgs(slot, inputPath, forceCopy = false, isConcat = false) {
   const args = [];
   if (slot.loop) {
     args.push('-stream_loop', '-1');
   }
-  args.push('-readrate', '1.0', '-readrate_initial_burst', '0.5', '-fflags', '+genpts', '-i', videoPath);
+  if (isConcat) {
+    args.push('-f', 'concat', '-safe', '0');
+  }
+  args.push('-readrate', '1.0', '-readrate_initial_burst', '0.5', '-fflags', '+genpts', '-i', inputPath);
 
   if (!forceCopy && slot.mode === 'reencode') {
     const prof = resolveProfile(slot.profile, slot.bitrate);
@@ -230,53 +331,182 @@ function getPreparedPath(videoFile, profileKey) {
   return path.join(PREPARED_DIR, `${safeBase}_${safeProf}_cbr.mp4`);
 }
 
-function prepareVideoThenStream(slot, sourcePath) {
+function prepareSingleFile(slot, videoFile, sourcePath, prof) {
+  return new Promise((resolve, reject) => {
+    const targetPath = getPreparedPath(videoFile, prof.key);
+    if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 0) {
+      return resolve(targetPath);
+    }
+
+    const tmpPath = `${targetPath}.tmp.mp4`;
+    if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+
+    pushLog(slot, `Preparing flat-CBR cache for "${videoFile}" (${prof.label})...`);
+
+    const prepArgs = [
+      '-y',
+      '-i', sourcePath,
+      '-vf', `scale=-2:${prof.height},fps=30`,
+      '-c:v', 'libx264',
+      '-preset', 'fast',
+      '-b:v', prof.bitrate,
+      '-minrate', prof.bitrate,
+      '-maxrate', prof.bitrate,
+      '-bufsize', prof.bitrate,
+      '-pix_fmt', 'yuv420p',
+      '-g', '60',
+      '-keyint_min', '60',
+      '-sc_threshold', '0',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-ar', '44100',
+      '-movflags', '+faststart',
+      tmpPath,
+    ];
+
+    const proc = spawn('ffmpeg', prepArgs, { windowsHide: true });
+    slot._proc = proc;
+    slot.pid = proc.pid;
+
+    let stderrBuffer = '';
+    proc.stderr.on('data', (chunk) => {
+      if (slot._proc !== proc) return;
+      stderrBuffer += chunk.toString();
+      const parts = stderrBuffer.split(/[\r\n]+/);
+      stderrBuffer = parts.pop() || '';
+      for (const line of parts) {
+        if (!line.trim()) continue;
+        if (!parseFfmpegProgress(slot, line)) {
+          pushLog(slot, line);
+        }
+      }
+    });
+
+    proc.on('error', (err) => {
+      if (slot._proc === proc) {
+        slot._proc = null;
+        slot.pid = null;
+      }
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      reject(new Error(`FFmpeg launch failed: ${err.message}`));
+    });
+
+    proc.on('close', (code) => {
+      if (slot._proc === proc) {
+        slot._proc = null;
+        slot.pid = null;
+      }
+      if (slot._manualStop || slot._proc !== null) {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        return reject(new Error('CANCELLED'));
+      }
+      if (code !== 0 || !fs.existsSync(tmpPath)) {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        return reject(new Error(`Video preparation failed (code ${code})`));
+      }
+      fs.renameSync(tmpPath, targetPath);
+      resolve(targetPath);
+    });
+  });
+}
+
+async function prepareVideosThenStream(slot, videoPaths) {
   const prof = resolveProfile(slot.profile, slot.bitrate);
-  const targetPath = getPreparedPath(slot.videoFile, prof.key);
-
-  if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 0) {
-    pushLog(slot, `Using cached CBR loop file (${prof.label}). Starting 0% CPU stream...`);
-    launchFfmpegStream(slot, targetPath, true);
-    return;
-  }
-
-  const tmpPath = `${targetPath}.tmp.mp4`;
-  if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-
   slot._manualStop = false;
   slot.lastError = null;
   slot.status = 'preparing';
   slot.startedAt = Date.now();
   slot.stats = {};
-  pushLog(slot, `Preparing flat-CBR YouTube loop file (${prof.label})...`);
 
-  const prepArgs = [
-    '-y',
-    '-i', sourcePath,
-    '-vf', `scale=-2:${prof.height},fps=30`,
-    '-c:v', 'libx264',
-    '-preset', 'fast',
-    '-b:v', prof.bitrate,
-    '-minrate', prof.bitrate,
-    '-maxrate', prof.bitrate,
-    '-bufsize', prof.bitrate,
-    '-pix_fmt', 'yuv420p',
-    '-g', '60',
-    '-keyint_min', '60',
-    '-sc_threshold', '0',
-    '-c:a', 'aac',
-    '-b:a', '128k',
-    '-ar', '44100',
-    '-movflags', '+faststart',
-    tmpPath,
-  ];
+  try {
+    const preparedPaths = [];
+    for (let i = 0; i < videoPaths.length; i++) {
+      if (slot._manualStop) return;
+      const outPath = await prepareSingleFile(slot, slot.videoFiles[i], videoPaths[i], prof);
+      preparedPaths.push(outPath);
+    }
 
-  const proc = spawn('ffmpeg', prepArgs, { windowsHide: true });
+    if (slot._manualStop) return;
+
+    pushLog(slot, `All ${preparedPaths.length} video(s) ready! Launching 0% CPU loop stream...`);
+    if (preparedPaths.length === 1) {
+      launchFfmpegStream(slot, preparedPaths[0], true, false);
+    } else {
+      const playlistPath = writeConcatPlaylist(slot.id, preparedPaths);
+      launchFfmpegStream(slot, playlistPath, true, true);
+    }
+  } catch (err) {
+    if (err.message === 'CANCELLED' || slot._manualStop) {
+      slot.status = 'stopped';
+      slot.startedAt = null;
+      pushLog(slot, 'Preparation cancelled by user.');
+      return;
+    }
+    slot.status = 'error';
+    slot.startedAt = null;
+    slot.lastError = err.message;
+    pushLog(slot, `ERROR: ${err.message}`);
+  }
+}
+
+function startFfmpegProcess(slot) {
+  if (slot._reconnectTimer) {
+    clearTimeout(slot._reconnectTimer);
+    slot._reconnectTimer = null;
+  }
+
+  const files = normalizeVideoFiles(slot.videoFiles, slot.videoFile);
+  if (!files.length) {
+    slot.status = 'error';
+    slot.lastError = 'No video files selected';
+    pushLog(slot, `ERROR: ${slot.lastError}`);
+    return;
+  }
+
+  const videoPaths = [];
+  for (const f of files) {
+    const vp = resolveVideoPath(f);
+    if (!vp || !fs.existsSync(vp)) {
+      slot.status = 'error';
+      slot.lastError = `Video file not found: ${f}`;
+      pushLog(slot, `ERROR: ${slot.lastError}`);
+      return;
+    }
+    videoPaths.push(vp);
+  }
+
+  if (slot.mode === 'prepared') {
+    prepareVideosThenStream(slot, videoPaths);
+    return;
+  }
+
+  if (videoPaths.length === 1) {
+    launchFfmpegStream(slot, videoPaths[0], false, false);
+  } else {
+    const playlistPath = writeConcatPlaylist(slot.id, videoPaths);
+    launchFfmpegStream(slot, playlistPath, false, true);
+  }
+}
+
+function launchFfmpegStream(slot, inputPath, forceCopy, isConcat = false) {
+  slot._manualStop = false;
+  slot.lastError = null;
+  slot.status = 'running';
+  slot.startedAt = Date.now();
+  slot.stats = {};
+
+  const args = buildFfmpegArgs(slot, inputPath, forceCopy, isConcat);
+  const modeLabel = forceCopy ? 'Prepared 0% CPU Copy' : (slot.mode === 'reencode' ? 'Live Re-encode' : 'Direct Copy');
+  const countLabel = slot.videoFiles.length > 1 ? ` (${slot.videoFiles.length} videos)` : '';
+  pushLog(slot, `Starting FFmpeg (${modeLabel}${countLabel}) -> ${slot.rtmpUrl}`);
+
+  const proc = spawn('ffmpeg', args, { windowsHide: true });
   slot._proc = proc;
   slot.pid = proc.pid;
 
   let stderrBuffer = '';
   proc.stderr.on('data', (chunk) => {
+    if (slot._proc !== proc) return;
     stderrBuffer += chunk.toString();
     const parts = stderrBuffer.split(/[\r\n]+/);
     stderrBuffer = parts.pop() || '';
@@ -288,82 +518,8 @@ function prepareVideoThenStream(slot, sourcePath) {
     }
   });
 
-  proc.on('close', (code) => {
-    slot._proc = null;
-    slot.pid = null;
-    if (slot._manualStop) {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-      slot.status = 'stopped';
-      slot.startedAt = null;
-      pushLog(slot, 'Preparation cancelled by user.');
-      return;
-    }
-    if (code !== 0 || !fs.existsSync(tmpPath)) {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-      slot.status = 'error';
-      slot.startedAt = null;
-      slot.lastError = `Video preparation failed (code ${code})`;
-      pushLog(slot, `ERROR: ${slot.lastError}`);
-      return;
-    }
-    fs.renameSync(tmpPath, targetPath);
-    pushLog(slot, 'Video prepared! Launching seamless 24/7 loop stream...');
-    launchFfmpegStream(slot, targetPath, true);
-  });
-}
-
-function startFfmpegProcess(slot) {
-  if (slot._reconnectTimer) {
-    clearTimeout(slot._reconnectTimer);
-    slot._reconnectTimer = null;
-  }
-
-  const videoPath = resolveVideoPath(slot.videoFile);
-  if (!videoPath || !fs.existsSync(videoPath)) {
-    slot.status = 'error';
-    slot.lastError = `Video file not found: ${slot.videoFile}`;
-    pushLog(slot, `ERROR: ${slot.lastError}`);
-    return;
-  }
-
-  if (slot.mode === 'prepared') {
-    prepareVideoThenStream(slot, videoPath);
-    return;
-  }
-
-  launchFfmpegStream(slot, videoPath, false);
-}
-
-function launchFfmpegStream(slot, videoPath, forceCopy) {
-  slot._manualStop = false;
-  slot.lastError = null;
-  slot.status = 'running';
-  slot.startedAt = Date.now();
-  slot.stats = {};
-
-  const args = buildFfmpegArgs(slot, videoPath, forceCopy);
-  const modeLabel = forceCopy ? 'Prepared 0% CPU Copy' : (slot.mode === 'reencode' ? 'Live Re-encode' : 'Direct Copy');
-  pushLog(slot, `Starting FFmpeg (${modeLabel}) -> ${slot.rtmpUrl}`);
-
-  const proc = spawn('ffmpeg', args, { windowsHide: true });
-  slot._proc = proc;
-  slot.pid = proc.pid;
-
-  let stderrBuffer = '';
-  proc.stderr.on('data', (chunk) => {
-    stderrBuffer += chunk.toString();
-    const parts = stderrBuffer.split(/[\r\n]+/);
-    stderrBuffer = parts.pop() || '';
-    for (const line of parts) {
-      if (!line.trim()) continue;
-      const isProgress = parseFfmpegProgress(slot, line);
-      if (!isProgress) {
-        pushLog(slot, line);
-      }
-    }
-  });
-
   proc.on('error', (err) => {
+    if (slot._proc !== proc) return;
     slot.status = 'error';
     slot.lastError = err.message;
     slot._proc = null;
@@ -372,6 +528,7 @@ function launchFfmpegStream(slot, videoPath, forceCopy) {
   });
 
   proc.on('close', (code) => {
+    if (slot._proc !== proc) return; // Ignore stale process close after restart
     slot._proc = null;
     slot.pid = null;
 
@@ -395,7 +552,10 @@ function launchFfmpegStream(slot, videoPath, forceCopy) {
     } else {
       slot.status = code === 0 ? 'stopped' : 'error';
       slot.startedAt = null;
-      if (code !== 0) {
+      if (code === 0) {
+        slot.wasRunning = false;
+        saveSlots();
+      } else {
         slot.lastError = `FFmpeg exited with code ${code}`;
       }
     }
@@ -408,33 +568,105 @@ function stopFfmpegProcess(slot) {
     clearTimeout(slot._reconnectTimer);
     slot._reconnectTimer = null;
   }
-  if (slot._proc) {
+
+  const procRef = slot._proc;
+  slot._proc = null;
+  slot.pid = null;
+  slot.status = 'stopped';
+  slot.startedAt = null;
+
+  if (!procRef) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+
+    procRef.once('close', done);
+    procRef.once('error', done);
+
     try {
-      slot._proc.stdin.write('q');
+      procRef.stdin.write('q');
     } catch {
       // ignore
     }
-    const procRef = slot._proc;
+
     setTimeout(() => {
-      if (procRef && !procRef.killed) {
+      if (!settled) {
         try {
-          procRef.kill('SIGTERM');
+          procRef.kill('SIGKILL');
         } catch {
           // ignore
         }
+        done();
       }
-    }, 1500);
+    }, 1500).unref();
+  });
+}
+
+function probeVideoMetadata(filePath, cacheKey) {
+  if (videoMetaCache.has(cacheKey)) {
+    return Promise.resolve(videoMetaCache.get(cacheKey));
   }
-  slot.status = 'stopped';
-  slot.startedAt = null;
-  slot.pid = null;
+  return new Promise((resolve) => {
+    const proc = spawn('ffprobe', [
+      '-v', 'quiet',
+      '-print_format', 'json',
+      '-show_format',
+      '-show_streams',
+      filePath,
+    ], { windowsHide: true });
+
+    let out = '';
+    proc.stdout.on('data', (d) => { out += d.toString(); });
+    proc.on('error', () => resolve(null));
+    proc.on('close', (code) => {
+      if (code !== 0 || !out) return resolve(null);
+      try {
+        const parsed = JSON.parse(out);
+        const vStream = (parsed.streams || []).find((s) => s.codec_type === 'video');
+        const durationSec = parsed.format && parsed.format.duration ? Math.round(Number(parsed.format.duration)) : null;
+        const meta = {
+          durationSec: Number.isFinite(durationSec) ? durationSec : null,
+          width: vStream ? vStream.width : null,
+          height: vStream ? vStream.height : null,
+          codec: vStream ? vStream.codec_name : null,
+        };
+        videoMetaCache.set(cacheKey, meta);
+        resolve(meta);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
+function cleanupPreparedForVideo(filename) {
+  const safeBase = path.basename(filename, path.extname(filename)).replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (!safeBase || !fs.existsSync(PREPARED_DIR)) return;
+  const prefix = `${safeBase}_`;
+  for (const entry of fs.readdirSync(PREPARED_DIR)) {
+    if (entry.startsWith(prefix) && (entry.endsWith('_cbr.mp4') || entry.endsWith('.tmp.mp4'))) {
+      try {
+        fs.unlinkSync(path.join(PREPARED_DIR, entry));
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 function serializeSlot(slot) {
   return {
     id: slot.id,
     name: slot.name,
-    videoFile: slot.videoFile,
+    videoFile: slot.videoFiles[0] || slot.videoFile || '',
+    videoFiles: slot.videoFiles,
     rtmpUrl: slot.rtmpUrl,
     streamKeyMasked: maskKey(slot.streamKey),
     hasStreamKey: Boolean(slot.streamKey),
@@ -443,6 +675,8 @@ function serializeSlot(slot) {
     bitrate: slot.bitrate,
     loop: slot.loop,
     autoReconnect: slot.autoReconnect,
+    scheduleStart: slot.scheduleStart || '',
+    scheduleStop: slot.scheduleStop || '',
     status: slot.status,
     startedAt: slot.startedAt,
     pid: slot.pid,
@@ -466,20 +700,44 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.get('/api/videos', (_req, res) => {
+app.get('/api/videos', async (_req, res) => {
   const entries = fs.readdirSync(VIDEOS_DIR, { withFileTypes: true });
-  const videos = entries
+  const rawVideos = entries
     .filter((e) => e.isFile() && ALLOWED_VIDEO_EXTS.has(path.extname(e.name).toLowerCase()))
     .map((e) => {
-      const stat = fs.statSync(path.join(VIDEOS_DIR, e.name));
+      const fullPath = path.join(VIDEOS_DIR, e.name);
+      const stat = fs.statSync(fullPath);
       return {
         name: e.name,
         sizeBytes: stat.size,
         modifiedAt: stat.mtimeMs,
+        fullPath,
       };
     })
     .sort((a, b) => b.modifiedAt - a.modifiedAt);
+
+  const videos = await Promise.all(
+    rawVideos.map(async (v) => {
+      const cacheKey = `${v.name}:${v.sizeBytes}:${v.modifiedAt}`;
+      const meta = await probeVideoMetadata(v.fullPath, cacheKey);
+      return {
+        name: v.name,
+        sizeBytes: v.sizeBytes,
+        modifiedAt: v.modifiedAt,
+        meta,
+      };
+    })
+  );
+
   res.json({ videos });
+});
+
+app.get('/api/videos/:filename/stream', (req, res) => {
+  const target = resolveVideoPath(req.params.filename);
+  if (!target || !fs.existsSync(target)) {
+    return res.status(404).json({ error: 'Video not found' });
+  }
+  res.sendFile(target);
 });
 
 app.post('/api/videos/upload', upload.single('video'), (req, res) => {
@@ -498,8 +756,9 @@ app.post('/api/videos/upload', upload.single('video'), (req, res) => {
 app.delete('/api/videos/:filename', (req, res) => {
   const safeName = path.basename(req.params.filename);
   for (const slot of streams.values()) {
-    if (slot.videoFile === safeName && (slot.status === 'running' || slot.status === 'reconnecting')) {
-      return res.status(409).json({ error: 'Cannot delete a video that is currently streaming' });
+    const usesVideo = slot.videoFiles.includes(safeName) || slot.videoFile === safeName;
+    if (usesVideo && ['running', 'reconnecting', 'preparing'].includes(slot.status)) {
+      return res.status(409).json({ error: 'Cannot delete a video that is currently streaming or preparing' });
     }
   }
   const target = resolveVideoPath(safeName);
@@ -507,6 +766,7 @@ app.delete('/api/videos/:filename', (req, res) => {
     return res.status(404).json({ error: 'Video not found' });
   }
   fs.unlinkSync(target);
+  cleanupPreparedForVideo(safeName);
   res.json({ ok: true });
 });
 
@@ -516,11 +776,12 @@ app.get('/api/streams', (_req, res) => {
   });
 });
 
-app.post('/api/streams/start', (req, res) => {
+app.post('/api/streams/start', async (req, res) => {
   const {
     id,
     name,
     videoFile,
+    videoFiles,
     rtmpUrl,
     streamKey,
     mode,
@@ -528,20 +789,23 @@ app.post('/api/streams/start', (req, res) => {
     bitrate,
     loop,
     autoReconnect,
+    scheduleStart,
+    scheduleStop,
   } = req.body || {};
 
   const existing = id ? streams.get(id) : null;
+  const resolvedFiles = normalizeVideoFiles(videoFiles, videoFile);
   const resolvedKey = streamKey || (existing ? existing.streamKey : '');
-  if (!videoFile) {
-    return res.status(400).json({ error: 'Please select a video file' });
+  if (!resolvedFiles.length) {
+    return res.status(400).json({ error: 'Please select at least one video file' });
   }
   if (!resolvedKey) {
-    return res.status(400).json({ error: 'Please enter your YouTube Stream Key' });
+    return res.status(400).json({ error: 'Please enter your Stream Key' });
   }
 
   const slotId = id || `stream_${Date.now()}`;
-  if (existing && (existing.status === 'running' || existing.status === 'reconnecting' || existing.status === 'preparing')) {
-    stopFfmpegProcess(existing);
+  if (existing && ['running', 'reconnecting', 'preparing'].includes(existing.status)) {
+    await stopFfmpegProcess(existing);
   }
 
   const slot = existing || {
@@ -554,7 +818,8 @@ app.post('/api/streams/start', (req, res) => {
   };
 
   slot.name = (name || 'YouTube 24/7 Stream').trim();
-  slot.videoFile = path.basename(videoFile);
+  slot.videoFiles = resolvedFiles;
+  slot.videoFile = resolvedFiles[0];
   slot.rtmpUrl = (rtmpUrl || 'rtmp://a.rtmp.youtube.com/live2').trim();
   slot.streamKey = resolvedKey.trim();
   const prof = resolveProfile(profile, bitrate);
@@ -563,51 +828,140 @@ app.post('/api/streams/start', (req, res) => {
   slot.bitrate = prof.bitrate;
   slot.loop = loop !== false;
   slot.autoReconnect = autoReconnect !== false;
+  slot.scheduleStart = scheduleStart ? String(scheduleStart) : '';
+  slot.scheduleStop = scheduleStop ? String(scheduleStop) : '';
+
+  const startMs = slot.scheduleStart ? Date.parse(slot.scheduleStart) : NaN;
+  const isFutureStart = Number.isFinite(startMs) && startMs > Date.now();
 
   streams.set(slotId, slot);
+
+  if (isFutureStart) {
+    slot.wasRunning = false;
+    slot.status = 'stopped';
+    slot.startedAt = null;
+    pushLog(slot, `Scheduled to start at ${new Date(startMs).toLocaleString()}`);
+    saveSlots();
+  } else {
+    slot.wasRunning = true;
+    saveSlots();
+    startFfmpegProcess(slot);
+  }
+
+  res.json({ ok: true, stream: serializeSlot(slot) });
+});
+
+app.post('/api/streams/:id/stop', async (req, res) => {
+  const slot = streams.get(req.params.id);
+  if (!slot) {
+    return res.status(404).json({ error: 'Stream slot not found' });
+  }
+  slot.wasRunning = false;
   saveSlots();
-  startFfmpegProcess(slot);
-
+  await stopFfmpegProcess(slot);
   res.json({ ok: true, stream: serializeSlot(slot) });
 });
 
-app.post('/api/streams/:id/stop', (req, res) => {
+app.delete('/api/streams/:id', async (req, res) => {
   const slot = streams.get(req.params.id);
   if (!slot) {
     return res.status(404).json({ error: 'Stream slot not found' });
   }
-  stopFfmpegProcess(slot);
-  res.json({ ok: true, stream: serializeSlot(slot) });
-});
-
-app.delete('/api/streams/:id', (req, res) => {
-  const slot = streams.get(req.params.id);
-  if (!slot) {
-    return res.status(404).json({ error: 'Stream slot not found' });
-  }
-  stopFfmpegProcess(slot);
+  await stopFfmpegProcess(slot);
   streams.delete(req.params.id);
   saveSlots();
   res.json({ ok: true });
 });
 
 app.use((err, _req, res, _next) => {
+  if (err && err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: `File too large. Max upload size is ${MAX_UPLOAD_MB} MB.` });
+  }
   res.status(400).json({ error: err.message || 'Request failed' });
 });
 
-loadSavedSlots();
+function runSchedulerTick() {
+  const now = Date.now();
+  let changed = false;
 
-const server = app.listen(PORT, () => {
-  console.log(`PulseStream running at http://localhost:${PORT}`);
-});
-
-function shutdown() {
   for (const slot of streams.values()) {
-    stopFfmpegProcess(slot);
+    if (slot.scheduleStart) {
+      const startMs = Date.parse(slot.scheduleStart);
+      if (Number.isFinite(startMs) && now >= startMs) {
+        slot.scheduleStart = '';
+        slot.wasRunning = true;
+        changed = true;
+        if (slot.status === 'stopped') {
+          pushLog(slot, 'Schedule triggered: starting stream...');
+          startFfmpegProcess(slot);
+        }
+      }
+    }
+    if (slot.scheduleStop) {
+      const stopMs = Date.parse(slot.scheduleStop);
+      if (Number.isFinite(stopMs) && now >= stopMs) {
+        slot.scheduleStop = '';
+        slot.wasRunning = false;
+        changed = true;
+        if (['running', 'preparing', 'reconnecting'].includes(slot.status)) {
+          pushLog(slot, 'Schedule triggered: stopping stream...');
+          stopFfmpegProcess(slot);
+        }
+      }
+    }
   }
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 2000).unref();
+
+  if (changed) {
+    saveSlots();
+  }
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+function startServer() {
+  loadSavedSlots();
+
+  // Auto-resume streams that were running before server reboot
+  for (const slot of streams.values()) {
+    if (slot.wasRunning) {
+      pushLog(slot, 'Auto-resuming stream from previous session...');
+      startFfmpegProcess(slot);
+    }
+  }
+
+  const schedulerTimer = setInterval(runSchedulerTick, 10000);
+  schedulerTimer.unref();
+
+  const server = app.listen(PORT, () => {
+    console.log(`PulseStream running at http://localhost:${PORT}`);
+  });
+
+  async function shutdown() {
+    clearInterval(schedulerTimer);
+    await Promise.all(Array.from(streams.values()).map((slot) => stopFfmpegProcess(slot)));
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  }
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  return server;
+}
+
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = {
+  app,
+  streams,
+  loadEnvFile,
+  encryptSecret,
+  decryptSecret,
+  normalizeVideoFiles,
+  resolveVideoPath,
+  cleanupPreparedForVideo,
+  stopFfmpegProcess,
+  runSchedulerTick,
+  loadSavedSlots,
+  saveSlots,
+  startServer,
+};

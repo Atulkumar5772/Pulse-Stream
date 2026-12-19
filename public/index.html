@@ -184,6 +184,12 @@
                   <select id="slot-video" required>
                     <option value="">-- No videos yet (click + Upload video) --</option>
                   </select>
+                  <div class="playlist-add-row">
+                    <select id="playlist-add-select">
+                      <option value="">+ Add another video to playlist...</option>
+                    </select>
+                  </div>
+                  <div id="playlist-chips" class="playlist-chips"></div>
                   <div id="inline-upload-wrap" class="inline-upload-progress hidden">
                     <div class="progress-bar"><div id="inline-upload-fill" class="progress-fill"></div></div>
                     <span id="inline-upload-text" class="progress-text">0%</span>
@@ -233,6 +239,17 @@
                     <option value="1080p_3500k">1080p HD (3500k CBR)</option>
                     <option value="1080p_4500k">1080p High (4500k CBR)</option>
                   </select>
+                </div>
+              </div>
+
+              <div class="row-2">
+                <div class="field">
+                  <label for="slot-schedule-start">Schedule Auto-Start (Optional)</label>
+                  <input id="slot-schedule-start" type="datetime-local" />
+                </div>
+                <div class="field">
+                  <label for="slot-schedule-stop">Schedule Auto-Stop (Optional)</label>
+                  <input id="slot-schedule-stop" type="datetime-local" />
                 </div>
               </div>
 
@@ -313,6 +330,16 @@
           <div id="video-list" class="video-grid"></div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <div id="preview-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="card-head-row">
+        <h3 id="preview-title">Video Preview</h3>
+        <button type="button" id="close-preview-btn" class="btn btn-outline btn-sm">Close</button>
+      </div>
+      <video id="preview-player" class="preview-video" controls preload="metadata"></video>
     </div>
   </div>
 

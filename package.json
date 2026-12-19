@@ -4,7 +4,8 @@
   "description": "PulseStream — Free self-hosted 24/7 YouTube & RTMP loop streaming studio powered by FFmpeg",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test tests/*.test.js"
   },
   "keywords": [
     "youtube-live",
