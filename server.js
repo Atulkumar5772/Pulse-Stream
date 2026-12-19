@@ -6,6 +6,10 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const ROOT_DIR = __dirname;
+const LOCAL_BIN_DIR = path.join(ROOT_DIR, 'bin');
+if (fs.existsSync(LOCAL_BIN_DIR)) {
+  process.env.PATH = `${LOCAL_BIN_DIR}${path.delimiter}${process.env.PATH || ''}`;
+}
 
 // Load .env file if present (zero-dependency)
 function loadEnvFile(envPath = path.join(ROOT_DIR, '.env')) {
